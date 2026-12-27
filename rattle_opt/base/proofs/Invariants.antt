@@ -1,0 +1,49 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.astc_encoder_base.crate.given use
+    conv_x_interior_f32x8_base-given, conv_x_pixel_base-given, conv_yz_f32x8_base-given,
+    conv_yz_scale_base-given
+from Rattle.astc_encoder_base.specs use
+    clane_f32, conv_tap_sum, conv_x_bound_acc, lane_f32, weight_sum_spec, zero32
+from RattleIeee.Float use canonicalize
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub conv_x_pixel_base {𝓁} : conv_x_pixel_base-given {𝓁, _}
+conv_x_pixel_base = record {
+    loop-t = λ now.
+        (now.t ≤ 2 * now.radius + 1)
+        × (canonicalize now.sum ≡ (conv_x_bound_acc now.row.now now.coeffs.now now.xdim now.radius now.x now.t).0)
+        × (canonicalize now.weight_sum ≡ (conv_x_bound_acc now.row.now now.coeffs.now now.xdim now.radius now.x now.t).1);
+    loop-t-measure = λ now. now.num_taps - now.t;
+}
+
+abbrev pub conv_x_interior_f32x8_base {𝓁} : conv_x_interior_f32x8_base-given {𝓁, _}
+conv_x_interior_f32x8_base = record {
+    loop-t = λ now.
+        (now.t ≤ 2 * now.radius + 1)
+        × ((l : ℕ) → l < 8 →
+            clane_f32 now.sum l
+            ≡ conv_tap_sum now.row.now now.coeffs.now ((now.x - now.radius) + l) 1 0 now.t);
+    loop-t-measure = λ now. now.num_taps - now.t;
+}
+
+abbrev pub conv_yz_f32x8_base {𝓁} : conv_yz_f32x8_base-given {𝓁, _}
+conv_yz_f32x8_base = record {
+    loop-i = λ now.
+        (now.i ≤ now.count)
+        × ((l : ℕ) → l < 8 →
+            clane_f32 now.sum l
+            ≡ conv_tap_sum now.input.now now.coeffs.now (now.row_off + l) now.stride now.t0 now.i);
+    loop-i-measure = λ now. now.count - now.i;
+}
+
+abbrev pub conv_yz_scale_base {𝓁} : conv_yz_scale_base-given {𝓁, _}
+conv_yz_scale_base = record {
+    loop-i = λ now.
+        (now.i ≤ now.count)
+        × (canonicalize now.wsum ≡ weight_sum_spec now.coeffs.now now.t0 now.i);
+    loop-i-measure = λ now. now.count - now.i;
+}

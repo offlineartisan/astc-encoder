@@ -1,0 +1,207 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exporting paired `*_base` and `*_opt` proved Rattle kernels for
+//! `ARM-software/astc-encoder`'s `apply_1d_convolution_3d`.
+//! Uses a fixed `[f32x8; 15]` stack array (matching C++ `vfloat vweights[15]`, zero heap allocation).
+
+use astc_encoder_base::{
+    conv_x_interior_f32x8_base, conv_x_pixel_base, conv_yz_f32x8_base, conv_yz_scale_base,
+};
+use astc_encoder_opt::{
+    conv_x_interior_f32x8_opt, conv_x_left_border_opt, conv_x_mid_scalar_opt, conv_x_narrow_opt,
+    conv_x_right_border_opt, conv_yz_border_f32x8_opt, conv_yz_interior_f32x8_opt,
+};
+use dsp_core::store_f32x8;
+use std::simd::f32x8;
+
+ghost { from native.List use get_elem? };
+
+#[total]
+fn build_vweights(coeffs: &[f32], num_taps: usize) -> [f32x8; 15]
+    requires max_taps { num_taps ≤ 15 }
+    requires taps { num_taps ≤ length coeffs.now }
+    ensures match_lanes {
+        (t : ℕ) → t < num_taps → (l : ℕ) → l < 8 →
+            (vw : _) → get_elem? result t ≡ Some vw →
+            specs.lane_f32 vw l ≡ specs.lane_f32 coeffs.now t
+    }
+{
+    let mut vw = [f32x8::splat(0.0f32); 15];
+    let mut t: usize = 0;
+    while t < num_taps {
+        vw[t] = f32x8::splat(coeffs[t]);
+        t += 1;
+    }
+    vw
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn astc_enc_conv_x_row_base(
+    row: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    radius: usize,
+    out: &mut [f32],
+) {
+    if radius > 7 || xdim > row.len() || xdim > out.len() || 2 * radius + 1 > coeffs.len() {
+        return;
+    }
+    if xdim >= usize::MAX - radius - 2 {
+        return;
+    }
+    let excl = 2 * radius + 7;
+    let safe_w = if xdim > excl { xdim - excl } else { 0 };
+    let mut x: usize = 0;
+    while x < xdim {
+        if x >= radius && x - radius < safe_w && x + radius + 8 <= row.len() && x + 8 <= out.len() {
+            let v = conv_x_interior_f32x8_base(row, coeffs, radius, x);
+            store_f32x8(out, x, v);
+            x += 8;
+        } else {
+            out[x] = conv_x_pixel_base(row, coeffs, xdim, radius, x);
+            x += 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn astc_enc_conv_x_row_opt(
+    row: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    radius: usize,
+    out: &mut [f32],
+) {
+    if radius > 7 || xdim > row.len() || xdim > out.len() || 2 * radius + 1 > coeffs.len() {
+        return;
+    }
+    if xdim >= usize::MAX - radius - 2 {
+        return;
+    }
+    let num_taps = 2 * radius + 1;
+    let excl = 2 * radius + 7;
+    let safe_w = if xdim > excl { xdim - excl } else { 0 };
+    let mut x: usize = 0;
+
+    if safe_w > 0 {
+        let vweights = build_vweights(coeffs, num_taps);
+        let safe_end = radius + safe_w;
+
+        while x < radius {
+            out[x] = conv_x_left_border_opt(row, coeffs, xdim, radius, x);
+            x += 1;
+        }
+        while x < safe_end {
+            let v = conv_x_interior_f32x8_opt(row, &vweights, coeffs, radius, x);
+            store_f32x8(out, x, v);
+            x += 8;
+        }
+        let right_border = xdim - radius;
+        while x < right_border {
+            out[x] = conv_x_mid_scalar_opt(row, coeffs, xdim, radius, x);
+            x += 1;
+        }
+        while x < xdim {
+            out[x] = conv_x_right_border_opt(row, coeffs, xdim, radius, x);
+            x += 1;
+        }
+    } else {
+        while x < xdim {
+            out[x] = conv_x_narrow_opt(row, coeffs, xdim, radius, x);
+            x += 1;
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn astc_enc_conv_yz_row_base(
+    input: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    row_off: usize,
+    stride: usize,
+    radius: usize,
+    t0: usize,
+    count: usize,
+    out: &mut [f32],
+) {
+    if radius > 7 || count == 0 || t0 > 15 || count > 15 || t0 + count > coeffs.len() || xdim > out.len() {
+        return;
+    }
+    if xdim > (1usize << 40) || stride > (1usize << 40) {
+        return;
+    }
+    if row_off > (1usize << 48) || row_off > input.len() || (t0 + count) * stride > input.len() {
+        return;
+    }
+    let scale = if t0 == 0 && count == 2 * radius + 1 {
+        1.0f32
+    } else {
+        conv_yz_scale_base(coeffs, t0, count)
+    };
+    let mut x: usize = 0;
+    while x < xdim {
+        if x + 8 <= out.len()
+            && row_off + x + (t0 + count) * stride + 8 < input.len()
+            && row_off + x + (t0 + count) * stride + 8 < (1usize << 62)
+        {
+            let v = conv_yz_f32x8_base(input, coeffs, row_off + x, stride, t0, count, scale);
+            store_f32x8(out, x, v);
+        }
+        x += 8;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn astc_enc_conv_yz_row_opt(
+    input: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    row_off: usize,
+    stride: usize,
+    radius: usize,
+    t0: usize,
+    count: usize,
+    out: &mut [f32],
+) {
+    if radius > 7 || count == 0 || t0 > 15 || count > 15 || 2 * radius + 1 > coeffs.len()
+        || t0 + count > coeffs.len() || t0 + count > 2 * radius + 1 || xdim > out.len()
+    {
+        return;
+    }
+    if xdim > (1usize << 40) || stride > (1usize << 40) {
+        return;
+    }
+    if row_off > (1usize << 48) || row_off > input.len() || (t0 + count) * stride > input.len() {
+        return;
+    }
+    let num_taps = 2 * radius + 1;
+    let vweights = build_vweights(coeffs, num_taps);
+    if t0 == 0 && count == num_taps {
+        let mut x: usize = 0;
+        while x < xdim {
+            if x + 8 <= out.len()
+                && row_off + x + (2 * radius) * stride + 8 < input.len()
+                && row_off + x + (2 * radius) * stride + 8 < (1usize << 62)
+            {
+                let v = conv_yz_interior_f32x8_opt(input, &vweights, coeffs, row_off + x, stride, radius);
+                store_f32x8(out, x, v);
+            }
+            x += 8;
+        }
+    } else {
+        let scale = conv_yz_scale_base(coeffs, t0, count);
+        let mut x: usize = 0;
+        while x < xdim {
+            if x + 8 <= out.len()
+                && row_off + x + (t0 + count) * stride + 8 < input.len()
+                && row_off + x + (t0 + count) * stride + 8 < (1usize << 62)
+            {
+                let v = conv_yz_border_f32x8_opt(input, &vweights, coeffs, row_off + x, stride, t0, count, scale);
+                store_f32x8(out, x, v);
+            }
+            x += 8;
+        }
+    }
+}

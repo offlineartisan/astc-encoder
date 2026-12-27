@@ -1,0 +1,68 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.astc_encoder_base.crate.needs use
+    conv_x_interior_f32x8_base-loop-t-preserved-goal,
+    conv_yz_f32x8_base-loop-i-preserved-goal
+from Rattle.astc_encoder_base.specs use clane_f32, conv_tap_sum, fir_mac32, lane_f32
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.dsp_core.specs.Lemmas.Canon use add-canon-l, canon
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use elem_lane_f32_rec, splat_lane_eq
+from RattleIeee.Arithmetic use add, mul
+from RattleIeee.Float use binary32
+from native.List use elements, get_elem?
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    ( auto, with_elements, lanes, canon, elements, elem_lane_f32_rec )
+
+pub conv_x_interior_f32x8_base-loop-t-preserved {𝓁} :
+    conv_x_interior_f32x8_base-loop-t-preserved-goal {𝓁}
+conv_x_interior_f32x8_base-loop-t-preserved known =
+    ( omega only (known.t.is, known.loop-t-test.is, known.num_taps.is)
+    , λ l hl.
+        let hstep = known.fir_mac_f32x8-sum.ensures.value l hl in
+        let hacc = known.loop-t.invariant.1 l hl in
+        let hv = known.load_f32x8-v.ensures.value l hl in
+        let hw = splat_lane_eq 8 known.element-coeffs.value known.splat-w.result l
+                    known.splat-w.ensures.value hl in
+        let hc = elem_lane_f32_rec known.args.coeffs.now known.loop-t.t known.element-coeffs.value
+                    known.element-coeffs.is in
+        let hnext : known.t.result ≡ suc known.loop-t.t = omega only (known.t.is) in
+        let hidx : (known.args.x - known.args.radius) + known.loop-t.t + l
+                   ≡ ((known.args.x - known.args.radius) + l) + (0 + known.loop-t.t) * 1 =
+                   omega only (known.requires.lo) in
+        let hrhs =
+            ap (λ k. conv_tap_sum known.args.row.now known.args.coeffs.now
+                        ((known.args.x - known.args.radius) + l) 1 0 k) hnext
+        in
+        let h1 = hstep ∙ sym (add-canon-l binary32 (lane_f32 known.loop-t.sum l)
+                    (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                  (lane_f32 known.splat-w.result l))) in
+        let h2 = ap (λ a. add binary32 a (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                                       (lane_f32 known.splat-w.result l))) hacc in
+        let h3 = ap (λ v. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 v (lane_f32 known.splat-w.result l))) hv in
+        let h4 = ap (λ w. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.row.now ((known.args.x - known.args.radius) + known.loop-t.t + l)) w))
+                    (hw ∙ hc) in
+        let hz : known.loop-t.t ≡ 0 + known.loop-t.t = omega in
+        let h5 = ap (λ ix. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.row.now ix)
+                                          (lane_f32 known.args.coeffs.now known.loop-t.t))) hidx in
+        let h6 = ap (λ tt. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.row.now
+                                (((known.args.x - known.args.radius) + l) + (0 + known.loop-t.t) * 1))
+                                          (lane_f32 known.args.coeffs.now tt))) hz in
+        h1 ∙ h2 ∙ h3 ∙ h4 ∙ h5 ∙ h6 ∙ sym hrhs
+    )

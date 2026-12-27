@@ -1,0 +1,44 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.astc_encoder_bridge.crate.needs use build_vweights-loop-t-preserved-goal
+from Rattle.astc_encoder_bridge.specs use lane_f32
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use elem_lane_f32_rec, splat_lane_eq
+from RattleGenerated.Prelude use Some
+from native.List use elements, get_elem?, length, lengths, set
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic =
+    ( auto, with_elements, lanes, elements, elem_lane_f32_rec, at_set_same, at_set_other )
+
+pub build_vweights-loop-t-preserved {𝓁} : build_vweights-loop-t-preserved-goal {𝓁}
+build_vweights-loop-t-preserved known =
+    ( omega only (known.t.is, known.loop-t-test.is)
+    , grind only (known.loop-t.invariant.1, lengths)
+    , λ i hi l hl v hv.
+        let cases : (i < known.loop-t.t) ⊎ (i ≡ known.loop-t.t) =
+            omega only (hi, known.t.is) in
+        elim cases
+            [ inl hlt ↦
+                let hne = at_set_other known.loop-t.vw known.loop-t.t i known.splat-vw.result
+                            (omega only (hlt)) in
+                let hprev : get_elem? known.loop-t.vw i ≡ Some v = sym hne ∙ hv in
+                known.loop-t.invariant.2 i hlt l hl v hprev
+            | inr heq ↦
+                let hsame = at_set_same known.loop-t.vw known.loop-t.t known.splat-vw.result
+                                (omega only (known.loop-t.invariant.1, known.loop-t-test.is, known.requires.max_taps)) in
+                let hv_t : get_elem? (set known.loop-t.vw known.loop-t.t known.splat-vw.result) known.loop-t.t ≡ Some v =
+                    ap (λ k. get_elem? (set known.loop-t.vw known.loop-t.t known.splat-vw.result) k) (sym heq) ∙ hv in
+                let hsome : Some known.splat-vw.result ≡ Some v = sym hsame ∙ hv_t in
+                let hpush : v ≡ known.splat-vw.result = grind only (hsome) in
+                let hsp = splat_lane_eq 8 known.element-coeffs.value known.splat-vw.result l
+                            known.splat-vw.ensures.value hl in
+                let hc = elem_lane_f32_rec known.args.coeffs.now known.loop-t.t
+                            known.element-coeffs.value known.element-coeffs.is in
+                grind only (hpush, hsp, hc, heq) ]
+    )

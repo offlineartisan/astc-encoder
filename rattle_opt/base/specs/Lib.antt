@@ -1,0 +1,80 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Specifications for ASTC-encoder separable 1D convolution (Regime B, non-FMA binary32).
+-- Re-exports shared primitives from `@rattle_dsp_proofs//dsp_core` (zero duplication).
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+pub from Rattle.dsp_core.specs use clane_f32, fir_mac32, lane_f32, zero32
+from RattleIeee.Arithmetic use add, div, mul
+from RattleIeee.Float use Float, binary32, fin
+from RattleIntegers.Integer use pos
+from native.Bool use ltb
+from std.Bool use Bool, cond, false, ◌&&◌
+from std.List use List
+
+-- IEEE-754 binary32 +1.0f.
+abbrev pub one32 : Float
+one32 = fin false 1 (pos 0)
+
+-- X-direction safe interior width: xdim - min(2 * radius + simd_w - 1, xdim).
+abbrev pub safe_width_spec : ℕ → ℕ → ℕ → ℕ
+safe_width_spec xdim radius simd_w = xdim - min (2 * radius + simd_w - 1) xdim
+
+-- X-direction exclusive end of interior SIMD loop: radius + safe_width.
+abbrev pub safe_end_spec : ℕ → ℕ → ℕ → ℕ
+safe_end_spec xdim radius simd_w = radius + safe_width_spec xdim radius simd_w
+
+-- Left-to-right non-FMA FIR tap sum over `count` taps starting at `t0` with `stride`:
+--   acc <- acc + (input[off + (t0 + i) * stride] * coeffs[t0 + i])
+abbrev pub conv_tap_sum : List Float → List Float → ℕ → ℕ → ℕ → ℕ → Float
+conv_tap_sum _ _ _ _ _ zero = zero32
+conv_tap_sum input coeffs off stride t0 (suc n) =
+    let t = t0 + n in
+    fir_mac32
+        (conv_tap_sum input coeffs off stride t0 n)
+        (lane_f32 input (off + t * stride))
+        (lane_f32 coeffs t)
+
+-- Left-to-right weight sum over `count` taps starting at `t0`.
+abbrev pub weight_sum_spec : List Float → ℕ → ℕ → Float
+weight_sum_spec _ _ zero = zero32
+weight_sum_spec coeffs t0 (suc n) =
+    add binary32 (weight_sum_spec coeffs t0 n) (lane_f32 coeffs (t0 + n))
+
+-- Boundary-checked X-direction scalar (sum, weight_sum) accumulation over `count` taps.
+-- Tap `t` corresponds to offset `k = t - radius`, which is in bounds iff `radius <= x + t` and `x + t < xdim + radius`.
+abbrev pub conv_x_bound_acc : List Float → List Float → ℕ → ℕ → ℕ → ℕ → (Float × Float)
+conv_x_bound_acc _ _ _ _ _ zero = (zero32, zero32)
+conv_x_bound_acc row coeffs xdim radius x (suc n) =
+    let prev = conv_x_bound_acc row coeffs xdim radius x n in
+    let in_lo = ltb radius (suc (x + n)) in
+    let in_hi = ltb (x + n) (xdim + radius) in
+    let sx = x + n - radius in
+    let w = lane_f32 coeffs n in
+    cond (in_lo && in_hi)
+        (fir_mac32 prev.0 (lane_f32 row sx) w, add binary32 prev.1 w)
+        prev
+
+-- Boundary-checked X-direction scalar pixel result (normalized sum / weight_sum).
+abbrev pub conv_x_pixel_spec : List Float → List Float → ℕ → ℕ → ℕ → Float
+conv_x_pixel_spec row coeffs xdim radius x =
+    let p = conv_x_bound_acc row coeffs xdim radius x (2 * radius + 1) in
+    div binary32 p.0 p.1
+
+-- Unchecked (branchless) X-direction scalar (sum, weight_sum) accumulation over `count` taps starting at `t0`.
+abbrev pub conv_x_uncond_acc : List Float → List Float → ℕ → ℕ → ℕ → ℕ → (Float × Float)
+conv_x_uncond_acc _ _ _ _ _ zero = (zero32, zero32)
+conv_x_uncond_acc row coeffs radius x t0 (suc n) =
+    let prev = conv_x_uncond_acc row coeffs radius x t0 n in
+    let t = t0 + n in
+    let w = lane_f32 coeffs t in
+    (fir_mac32 prev.0 (lane_f32 row (x + t - radius)) w, add binary32 prev.1 w)
+
+-- Clamped tap bounds [t0, t0 + count) for a 1D slice at position `idx` with max index `max_idx`.
+abbrev pub clamp_t0 : ℕ → ℕ → ℕ
+clamp_t0 idx radius = radius - min idx radius
+
+abbrev pub clamp_t1 : ℕ → ℕ → ℕ → ℕ
+clamp_t1 idx max_idx radius = radius + min (max_idx - idx) radius
+
+abbrev pub clamp_count : ℕ → ℕ → ℕ → ℕ
+clamp_count idx max_idx radius = (clamp_t1 idx max_idx radius - clamp_t0 idx radius) + 1

@@ -1,0 +1,149 @@
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from RattleIeee.Arithmetic use div, mul };
+ghost { from RattleIeee.Float use binary32, canonicalize };
+
+use dsp_core::{add32, div32, fir_mac32, fir_mac_f32x8, load_f32x8, mul32, scale_f32x8};
+use std::simd::f32x8;
+
+/// Base X-direction boundary scalar pixel kernel (matches upstream `direction == 0` else branch).
+#[total]
+pub fn conv_x_pixel_base(
+    row: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    radius: usize,
+    x: usize,
+) -> f32
+    requires dim { xdim ≤ length row.now }
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    requires rad_fit { xdim + radius + 1 < 2 ^ 64 }
+    requires x_fit { x < xdim }
+    ensures value {
+        canonicalize result ≡ specs.conv_x_pixel_spec row.now coeffs.now xdim radius x
+    }
+{
+    let num_taps = 2 * radius + 1;
+    let mut sum = 0.0f32;
+    let mut weight_sum = 0.0f32;
+    let mut t: usize = 0;
+
+    while t < num_taps {
+        if x + t >= radius && x + t < xdim + radius {
+            let sx = x + t - radius;
+            let w = coeffs[t];
+            weight_sum = add32(weight_sum, w);
+            sum = fir_mac32(sum, row[sx], w);
+        }
+        t += 1;
+    }
+
+    div32(sum, weight_sum)
+}
+
+/// Base X-direction interior 8-wide SIMD kernel (matches upstream `direction == 0` if branch).
+/// Re-broadcasts `coeffs[t]` on every call and indexes `x + t - radius`.
+#[total]
+pub fn conv_x_interior_f32x8_base(
+    row: &[f32],
+    coeffs: &[f32],
+    radius: usize,
+    x: usize,
+) -> f32x8
+    requires lo { radius ≤ x }
+    requires hi { (x - radius) + (2 * radius) + 8 ≤ length row.now }
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    ensures value {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.conv_tap_sum row.now coeffs.now ((x - radius) + l) 1 0 (2 * radius + 1)
+    }
+{
+    let num_taps = 2 * radius + 1;
+    let mut sum = f32x8::splat(0.0f32);
+    let mut t: usize = 0;
+
+    while t < num_taps {
+        let w = f32x8::splat(coeffs[t]);
+        let v = load_f32x8(row, (x - radius) + t);
+        sum = fir_mac_f32x8(sum, v, w);
+        t += 1;
+    }
+
+    sum
+}
+
+/// Base Y/Z-direction 8-wide SIMD kernel (matches upstream `direction != 0` inner loop).
+/// Multiplies `t * stride` on every tap and unconditionally multiplies by `overall_scale`.
+#[total]
+pub fn conv_yz_f32x8_base(
+    input: &[f32],
+    coeffs: &[f32],
+    row_off: usize,
+    stride: usize,
+    t0: usize,
+    count: usize,
+    overall_scale: f32,
+) -> f32x8
+    requires taps { t0 + count ≤ length coeffs.now }
+    requires bounds { (i : ℕ) → i < count → row_off + (t0 + i) * stride + 8 ≤ length input.now }
+    requires no_ovf { row_off + (t0 + count) * stride + 8 < 2 ^ 64 }
+    ensures value {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ mul binary32 overall_scale
+                (specs.conv_tap_sum input.now coeffs.now (row_off + l) stride t0 count)
+    }
+{
+    let mut sum = f32x8::splat(0.0f32);
+    let mut i: usize = 0;
+
+    while i < count {
+        let t = t0 + i;
+        let w = f32x8::splat(coeffs[t]);
+        let v = load_f32x8(input, row_off + t * stride);
+        sum = fir_mac_f32x8(sum, v, w);
+        i += 1;
+    }
+
+    scale_f32x8(overall_scale, sum)
+}
+
+/// Helper: compute normalized scale factor `1.0 / sum_{i=0}^{count-1} coeffs[t0 + i]`.
+#[total]
+pub fn conv_yz_scale_base(
+    coeffs: &[f32],
+    t0: usize,
+    count: usize,
+) -> f32
+    requires taps { t0 + count ≤ length coeffs.now }
+    ensures value {
+        canonicalize result
+        ≡ div binary32 specs.one32 (specs.weight_sum_spec coeffs.now t0 count)
+    }
+{
+    let mut wsum = 0.0f32;
+    let mut i: usize = 0;
+
+    while i < count {
+        wsum = add32(wsum, coeffs[t0 + i]);
+        i += 1;
+    }
+
+    div32(1.0f32, wsum)
+}
+
+#[test]
+fn test_conv_base_smoke() {
+    let row = [1.0f32; 24];
+    let coeffs = [0.25f32, 0.5f32, 0.25f32];
+    let px = conv_x_pixel_base(&row, &coeffs, 24, 1, 0);
+    assert!(px == 1.0f32);
+    let v = conv_x_interior_f32x8_base(&row, &coeffs, 1, 1);
+    assert!(v.to_array()[0] == 1.0f32);
+    let sc = conv_yz_scale_base(&coeffs, 0, 2);
+    assert!(sc == 1.0f32 / 0.75f32);
+    let vy = conv_yz_f32x8_base(&row, &coeffs, 0, 1, 0, 3, 1.0f32);
+    assert!(vy.to_array()[0] == 1.0f32);
+}

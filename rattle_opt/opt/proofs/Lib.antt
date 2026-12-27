@@ -1,0 +1,470 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.astc_encoder_opt.crate.needs use
+    conv_x_interior_f32x8_opt-loop-t-preserved-goal,
+    conv_x_left_border_opt-returns-goal,
+    conv_x_mid_scalar_opt-returns-goal,
+    conv_x_narrow_opt-returns-goal,
+    conv_x_right_border_opt-returns-goal,
+    conv_yz_border_f32x8_opt-loop-i-preserved-goal,
+    conv_yz_border_f32x8_opt-returns-goal,
+    conv_yz_interior_f32x8_opt-loop-t-preserved-goal,
+    conv_yz_interior_f32x8_opt-returns-goal
+from Rattle.astc_encoder_opt.specs use
+    clane_f32, conv_tap_sum, conv_x_bound_acc, conv_x_pixel_spec, conv_x_uncond_acc,
+    fir_mac32, lane_f32, one32, safe_end_spec, safe_width_spec, zero32
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Lemmas.Numbers.Simd use lanes
+from Rattle.dsp_core.specs.Lemmas.Canon use add-canon-l, canon, div-canon-l, div-canon-r, mul-canon-r
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use elem_lane_f32_rec
+from RattleIeee.Arithmetic use add, div, mul
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, Format, binary32, canonical_nan, canonicalize, fin, inf, nan
+from native.Bool use ltb
+from native.List use elements, get_elem?
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- IEEE-754 identity: multiplying any float by +1.0f equals `rounded` (bit-exact for all non-sNaN
+-- floats, including +0.0, -0.0, subnormals, normals, +inf, -inf, and canonical NaN).
+pub mul_one_rounded : (fmt : Format) (x : Float) → mul fmt one32 x ≡ rounded fmt x
+unfolding mul rounded
+mul_one_rounded fmt (nan _ _ _) = refl
+mul_one_rounded fmt (inf s) = grind
+mul_one_rounded fmt (fin s m e) = grind
+
+-- X-direction split-loop index partition: when `safe_width > 0`, `radius <= safe_end <= xdim - radius`,
+-- and `2 * radius < xdim`.
+pub x_split_bounds :
+    (xdim radius simd_w : ℕ) → 1 ≤ simd_w → 0 < safe_width_spec xdim radius simd_w →
+    (radius ≤ safe_end_spec xdim radius simd_w)
+    × (safe_end_spec xdim radius simd_w ≤ xdim - radius)
+    × (2 * radius < xdim)
+x_split_bounds xdim radius simd_w hw hpos = grind
+
+-- Helper: when all taps in `[0, count)` are in bounds on both sides, `conv_x_bound_acc` equals `conv_x_uncond_acc`.
+pub conv_x_bound_eq_uncond_all :
+    (row coeffs : List Float) (xdim radius x count : ℕ) →
+    radius ≤ x →
+    x + count ≤ xdim + radius →
+    conv_x_bound_acc row coeffs xdim radius x count
+    ≡ conv_x_uncond_acc row coeffs radius x 0 count
+conv_x_bound_eq_uncond_all row coeffs xdim radius x zero _ _ = refl
+conv_x_bound_eq_uncond_all row coeffs xdim radius x (suc n) hlo hhi =
+    let hih = conv_x_bound_eq_uncond_all row coeffs xdim radius x n hlo omega in
+    let hin_lo : ltb radius (suc (x + n)) ≡ true = grind in
+    let hin_hi : ltb (x + n) (xdim + radius) ≡ true = grind in
+    let hz : n ≡ 0 + n = omega in
+    grind only (hih, hin_lo, hin_hi, hz)
+
+-- Helper: suffix skip lemma for right border — taps `[count, count + extra)` are all out of bounds
+-- on the right (`x + t >= xdim + radius`).
+pub conv_x_bound_skip_suffix :
+    (row coeffs : List Float) (xdim radius x count extra : ℕ) →
+    xdim + radius ≤ x + count →
+    conv_x_bound_acc row coeffs xdim radius x (count + extra)
+    ≡ conv_x_bound_acc row coeffs xdim radius x count
+conv_x_bound_skip_suffix row coeffs xdim radius x count zero _ =
+    ap (λ m. conv_x_bound_acc row coeffs xdim radius x m) omega
+conv_x_bound_skip_suffix row coeffs xdim radius x count (suc k) hge =
+    let hih = conv_x_bound_skip_suffix row coeffs xdim radius x count k hge in
+    let hstep : count + suc k ≡ suc (count + k) = omega in
+    let hin_hi : ltb (x + (count + k)) (xdim + radius) ≡ false = grind in
+    ap (λ m. conv_x_bound_acc row coeffs xdim radius x m) hstep
+    ∙ grind only (hih, hin_hi)
+
+-- Helper: general prefix skip lemma when `x + k <= radius`.
+pub conv_x_bound_skip_prefix_zero :
+    (row coeffs : List Float) (xdim radius x k : ℕ) →
+    x + k ≤ radius →
+    conv_x_bound_acc row coeffs xdim radius x k ≡ (zero32, zero32)
+conv_x_bound_skip_prefix_zero row coeffs xdim radius x zero _ = refl
+conv_x_bound_skip_prefix_zero row coeffs xdim radius x (suc k) hk =
+    let hih = conv_x_bound_skip_prefix_zero row coeffs xdim radius x k omega in
+    let hlt : ltb radius (suc (x + k)) ≡ false = grind in
+    grind only (hih, hlt)
+
+-- General prefix + interior lemma for any `t0` with `x + t0 <= radius` and `radius <= x + t0` when `count > 0`.
+pub conv_x_bound_eq_uncond_mid :
+    (row coeffs : List Float) (xdim radius x t0 count : ℕ) →
+    x + t0 ≤ radius →
+    (0 < count → radius ≤ x + t0) →
+    x + t0 + count ≤ xdim + radius →
+    conv_x_bound_acc row coeffs xdim radius x (t0 + count)
+    ≡ conv_x_uncond_acc row coeffs radius x t0 count
+conv_x_bound_eq_uncond_mid row coeffs xdim radius x t0 zero hle _ _ =
+    ap (λ m. conv_x_bound_acc row coeffs xdim radius x m) omega
+    ∙ conv_x_bound_skip_prefix_zero row coeffs xdim radius x t0 hle
+conv_x_bound_eq_uncond_mid row coeffs xdim radius x t0 (suc n) hle hge hhi =
+    let hih = conv_x_bound_eq_uncond_mid row coeffs xdim radius x t0 n hle (λ _. hge omega) omega in
+    let hstep : t0 + suc n ≡ suc (t0 + n) = omega in
+    let hlo_n : radius ≤ x + (t0 + n) = omega (hge omega) in
+    let hin_lo : ltb radius (suc (x + (t0 + n))) ≡ true = grind only (hlo_n) in
+    let hin_hi : ltb (x + (t0 + n)) (xdim + radius) ≡ true = grind only (hhi) in
+    ap (λ m. conv_x_bound_acc row coeffs xdim radius x m) hstep
+    ∙ grind only (hih, hin_lo, hin_hi)
+
+pub ruleset default_tactic =
+    ( auto, with_elements, lanes, canon, elements, elem_lane_f32_rec )
+
+-- Step helper for `fir_mac_f32x8` with a pre-broadcast `vweights` slice.
+pub conv_x_interior_f32x8_opt-loop-t-preserved {𝓁} :
+    conv_x_interior_f32x8_opt-loop-t-preserved-goal {𝓁}
+conv_x_interior_f32x8_opt-loop-t-preserved known =
+    ( omega only (known.t.is, known.loop-t-test.is, known.num_taps.is)
+    , λ l hl.
+        let hstep = known.fir_mac_f32x8-sum.ensures.value l hl in
+        let hacc = known.loop-t.invariant.1 l hl in
+        let hv = known.load_f32x8-v.ensures.value l hl in
+        let hw = known.requires.vmatch known.loop-t.t
+                    (omega only (known.loop-t-test.is, known.num_taps.is)) l hl
+                    known.element-vweights.value known.element-vweights.is in
+        let hnext : known.t.result ≡ suc known.loop-t.t = omega only (known.t.is) in
+        let hidx : known.base_off.result + known.loop-t.t + l
+                   ≡ ((known.args.x - known.args.radius) + l) + (0 + known.loop-t.t) * 1 =
+                   omega only (known.requires.lo, known.base_off.is) in
+        let hz : known.loop-t.t ≡ 0 + known.loop-t.t = omega in
+        let hrhs =
+            ap (λ k. conv_tap_sum known.args.row.now known.args.coeffs.now
+                        ((known.args.x - known.args.radius) + l) 1 0 k) hnext
+        in
+        let h1 = hstep ∙ sym (add-canon-l binary32 (lane_f32 known.loop-t.sum l)
+                    (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                  (lane_f32 known.element-vweights.value l))) in
+        let h2 = ap (λ a. add binary32 a (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                                       (lane_f32 known.element-vweights.value l))) hacc in
+        let h3 = ap (λ v. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 v (lane_f32 known.element-vweights.value l))) hv in
+        let h4 = ap (λ w. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.row.now
+                                (known.base_off.result + known.loop-t.t + l)) w)) hw in
+        let h5 = ap (λ ix. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.row.now ix)
+                                          (lane_f32 known.args.coeffs.now known.loop-t.t))) hidx in
+        let h6 = ap (λ tt. add binary32
+                            (conv_tap_sum known.args.row.now known.args.coeffs.now
+                                ((known.args.x - known.args.radius) + l) 1 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.row.now
+                                (((known.args.x - known.args.radius) + l) + (0 + known.loop-t.t) * 1))
+                                          (lane_f32 known.args.coeffs.now tt))) hz in
+        h1 ∙ h2 ∙ h3 ∙ h4 ∙ h5 ∙ h6 ∙ sym hrhs
+    )
+
+pub conv_yz_interior_f32x8_opt-loop-t-preserved {𝓁} :
+    conv_yz_interior_f32x8_opt-loop-t-preserved-goal {𝓁}
+conv_yz_interior_f32x8_opt-loop-t-preserved known =
+    ( omega only (known.t.is, known.loop-t-test.is, known.last_t.is)
+    , grind only (known.src_off.is, known.loop-t.invariant.1, known.t.is)
+    , λ l hl.
+        let hstep = known.fir_mac_f32x8-sum.ensures.value l hl in
+        let hacc = known.loop-t.invariant.2 l hl in
+        let hv = known.load_f32x8-v.ensures.value l hl in
+        let hw = known.requires.vmatch known.loop-t.t
+                    (omega only (known.loop-t-test.is, known.last_t.is)) l hl
+                    known.element-vweights.value known.element-vweights.is in
+        let hnext : known.t.result ≡ suc known.loop-t.t = omega only (known.t.is) in
+        let hidx : known.loop-t.src_off + l
+                   ≡ (known.args.row_off + l) + (0 + known.loop-t.t) * known.args.stride =
+                   grind only (known.loop-t.invariant.1) in
+        let hz : known.loop-t.t ≡ 0 + known.loop-t.t = omega in
+        let hrhs =
+            ap (λ k. conv_tap_sum known.args.input.now known.args.coeffs.now
+                        (known.args.row_off + l) known.args.stride 0 k) hnext
+        in
+        let h1 = hstep ∙ sym (add-canon-l binary32 (lane_f32 known.loop-t.sum l)
+                    (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                  (lane_f32 known.element-vweights.value l))) in
+        let h2 = ap (λ a. add binary32 a (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                                       (lane_f32 known.element-vweights.value l))) hacc in
+        let h3 = ap (λ v. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride 0 known.loop-t.t)
+                            (mul binary32 v (lane_f32 known.element-vweights.value l))) hv in
+        let h4 = ap (λ w. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.input.now (known.loop-t.src_off + l)) w)) hw in
+        let h5 = ap (λ ix. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.input.now ix)
+                                          (lane_f32 known.args.coeffs.now known.loop-t.t))) hidx in
+        let h6 = ap (λ tt. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride 0 known.loop-t.t)
+                            (mul binary32 (lane_f32 known.args.input.now
+                                ((known.args.row_off + l) + (0 + known.loop-t.t) * known.args.stride))
+                                          (lane_f32 known.args.coeffs.now tt))) hz in
+        h1 ∙ h2 ∙ h3 ∙ h4 ∙ h5 ∙ h6 ∙ sym hrhs
+    )
+
+pub conv_yz_interior_f32x8_opt-returns {𝓁} :
+    conv_yz_interior_f32x8_opt-returns-goal {𝓁}
+conv_yz_interior_f32x8_opt-returns known l hl =
+    let hstep = known.fir_mac_f32x8.ensures.value l hl in
+    let hacc = known.loop-t.invariant.2 l hl in
+    let hv = known.load_f32x8-v_last.ensures.value l hl in
+    let hw = known.requires.vmatch known.last_t.result
+                (omega only (known.last_t.is)) l hl
+                known.element-vweights.value known.element-vweights.is in
+    let hteq : known.loop-t.t ≡ 2 * known.args.radius = omega only (known.loop-t.invariant.0, known.loop-t-test.is, known.last_t.is) in
+    let hidx : known.loop-t.src_off + l
+               ≡ (known.args.row_off + l) + (0 + 2 * known.args.radius) * known.args.stride =
+               grind only (known.loop-t.invariant.1, hteq) in
+    let hz : known.last_t.result ≡ 0 + 2 * known.args.radius = omega only (known.last_t.is) in
+    let h1 = hstep ∙ sym (add-canon-l binary32 (lane_f32 known.loop-t.sum l)
+                (mul binary32 (lane_f32 known.load_f32x8-v_last.result l)
+                              (lane_f32 known.element-vweights.value l))) in
+    let h2 = ap (λ a. add binary32 a (mul binary32 (lane_f32 known.load_f32x8-v_last.result l)
+                                                   (lane_f32 known.element-vweights.value l)))
+                (hacc ∙ ap (λ k. conv_tap_sum known.args.input.now known.args.coeffs.now
+                                    (known.args.row_off + l) known.args.stride 0 k) hteq) in
+    let h3 = ap (λ v. add binary32
+                        (conv_tap_sum known.args.input.now known.args.coeffs.now
+                            (known.args.row_off + l) known.args.stride 0 (2 * known.args.radius))
+                        (mul binary32 v (lane_f32 known.element-vweights.value l))) hv in
+    let h4 = ap (λ w. add binary32
+                        (conv_tap_sum known.args.input.now known.args.coeffs.now
+                            (known.args.row_off + l) known.args.stride 0 (2 * known.args.radius))
+                        (mul binary32 (lane_f32 known.args.input.now (known.loop-t.src_off + l)) w)) hw in
+    let h5 = ap (λ ix. add binary32
+                        (conv_tap_sum known.args.input.now known.args.coeffs.now
+                            (known.args.row_off + l) known.args.stride 0 (2 * known.args.radius))
+                        (mul binary32 (lane_f32 known.args.input.now ix)
+                                      (lane_f32 known.args.coeffs.now known.last_t.result))) hidx in
+    let h6 = ap (λ tt. add binary32
+                        (conv_tap_sum known.args.input.now known.args.coeffs.now
+                            (known.args.row_off + l) known.args.stride 0 (2 * known.args.radius))
+                        (mul binary32 (lane_f32 known.args.input.now
+                            ((known.args.row_off + l) + (0 + 2 * known.args.radius) * known.args.stride))
+                                      (lane_f32 known.args.coeffs.now tt))) hz in
+    let hsuc : 2 * known.args.radius + 1 ≡ suc (2 * known.args.radius) = omega in
+    h1 ∙ h2 ∙ h3 ∙ h4 ∙ h5 ∙ h6 ∙ sym (ap (λ k. conv_tap_sum known.args.input.now known.args.coeffs.now
+                                                (known.args.row_off + l) known.args.stride 0 k)
+                                          hsuc)
+
+pub conv_yz_border_f32x8_opt-loop-i-preserved {𝓁} :
+    conv_yz_border_f32x8_opt-loop-i-preserved-goal {𝓁}
+conv_yz_border_f32x8_opt-loop-i-preserved known =
+    ( omega only (known.i.is, known.loop-i-test.is, known.last_i.is)
+    , grind only (known.src_off-2.is, known.loop-i.invariant.1, known.i.is)
+    , λ l hl.
+        let hstep = known.fir_mac_f32x8-sum.ensures.value l hl in
+        let hacc = known.loop-i.invariant.2 l hl in
+        let hv = known.load_f32x8-v.ensures.value l hl in
+        let hw = known.requires.vmatch (known.args.t0 + known.loop-i.i)
+                    (omega)
+                    (omega only (known.loop-i-test.is, known.last_i.is)) l hl
+                    known.element-vweights.value known.element-vweights.is in
+        let hnext : known.i.result ≡ suc known.loop-i.i = omega only (known.i.is) in
+        let hidx : known.loop-i.src_off + l
+                   ≡ (known.args.row_off + l) + (known.args.t0 + known.loop-i.i) * known.args.stride =
+                   grind only (known.loop-i.invariant.1) in
+        let hrhs =
+            ap (λ k. conv_tap_sum known.args.input.now known.args.coeffs.now
+                        (known.args.row_off + l) known.args.stride known.args.t0 k) hnext
+        in
+        let h1 = hstep ∙ sym (add-canon-l binary32 (lane_f32 known.loop-i.sum l)
+                    (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                  (lane_f32 known.element-vweights.value l))) in
+        let h2 = ap (λ a. add binary32 a (mul binary32 (lane_f32 known.load_f32x8-v.result l)
+                                                       (lane_f32 known.element-vweights.value l))) hacc in
+        let h3 = ap (λ v. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride known.args.t0 known.loop-i.i)
+                            (mul binary32 v (lane_f32 known.element-vweights.value l))) hv in
+        let h4 = ap (λ w. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride known.args.t0 known.loop-i.i)
+                            (mul binary32 (lane_f32 known.args.input.now (known.loop-i.src_off + l)) w)) hw in
+        let h5 = ap (λ ix. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride known.args.t0 known.loop-i.i)
+                            (mul binary32 (lane_f32 known.args.input.now ix)
+                                          (lane_f32 known.args.coeffs.now (known.args.t0 + known.loop-i.i)))) hidx in
+        h1 ∙ h2 ∙ h3 ∙ h4 ∙ h5 ∙ sym hrhs
+    )
+
+pub conv_yz_border_f32x8_opt-returns {𝓁} :
+    conv_yz_border_f32x8_opt-returns-goal {𝓁}
+conv_yz_border_f32x8_opt-returns known l hl =
+    let hieq : known.loop-i.i ≡ known.last_i.result = omega only (known.loop-i.invariant.0, known.loop-i-test.is) in
+    let hstep = known.fir_mac_f32x8-total_sum.ensures.value l hl in
+    let hacc = known.loop-i.invariant.2 l hl in
+    let hv = known.load_f32x8-v_last.ensures.value l hl in
+    let hw = known.requires.vmatch (known.args.t0 + known.last_i.result)
+                (omega only (known.last_i.is, known.requires.nonempty))
+                (omega only (known.last_i.is, known.requires.nonempty)) l hl
+                known.element-vweights.value known.element-vweights.is in
+    let hidx : known.loop-i.src_off + l
+               ≡ (known.args.row_off + l) + (known.args.t0 + known.last_i.result) * known.args.stride =
+               grind only (known.loop-i.invariant.1, hieq) in
+    let htot : clane_f32 known.fir_mac_f32x8-total_sum.result l
+               ≡ conv_tap_sum known.args.input.now known.args.coeffs.now
+                    (known.args.row_off + l) known.args.stride known.args.t0 known.args.count =
+        let h1 = hstep ∙ sym (add-canon-l binary32 (lane_f32 known.loop-i.sum l)
+                    (mul binary32 (lane_f32 known.load_f32x8-v_last.result l)
+                                  (lane_f32 known.element-vweights.value l))) in
+        let h2 = ap (λ a. add binary32 a (mul binary32 (lane_f32 known.load_f32x8-v_last.result l)
+                                                       (lane_f32 known.element-vweights.value l)))
+                    (hacc ∙ ap (λ k. conv_tap_sum known.args.input.now known.args.coeffs.now
+                                        (known.args.row_off + l) known.args.stride known.args.t0 k) hieq) in
+        let h3 = ap (λ v. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride known.args.t0 known.last_i.result)
+                            (mul binary32 v (lane_f32 known.element-vweights.value l))) hv in
+        let h4 = ap (λ w. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride known.args.t0 known.last_i.result)
+                            (mul binary32 (lane_f32 known.args.input.now (known.loop-i.src_off + l)) w)) hw in
+        let h5 = ap (λ ix. add binary32
+                            (conv_tap_sum known.args.input.now known.args.coeffs.now
+                                (known.args.row_off + l) known.args.stride known.args.t0 known.last_i.result)
+                            (mul binary32 (lane_f32 known.args.input.now ix)
+                                          (lane_f32 known.args.coeffs.now (known.args.t0 + known.last_i.result)))) hidx in
+        let hcnt : known.args.count ≡ suc known.last_i.result =
+            omega only (known.last_i.is, known.requires.nonempty) in
+        h1 ∙ h2 ∙ h3 ∙ h4 ∙ h5
+        ∙ sym (ap (λ k. conv_tap_sum known.args.input.now known.args.coeffs.now
+                            (known.args.row_off + l) known.args.stride known.args.t0 k) hcnt)
+    in
+    let hsc = known.scale_f32x8.ensures.value l hl in
+    hsc ∙ sym (mul-canon-r binary32 known.args.overall_scale (lane_f32 known.fir_mac_f32x8-total_sum.result l))
+    ∙ ap (λ v. mul binary32 known.args.overall_scale v) htot
+
+pub conv_x_left_border_opt-returns {𝓁} :
+    conv_x_left_border_opt-returns-goal {𝓁}
+conv_x_left_border_opt-returns known =
+    let heq = conv_x_bound_eq_uncond_mid
+                known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                known.t0.result known.count.result
+                (omega only (known.t0.is, known.requires.left))
+                (λ _. omega only (known.t0.is, known.requires.left))
+                (omega only (known.t0.is, known.count.is, known.requires.left, known.requires.wide)) in
+    let hlen : 2 * known.args.radius + 1 ≡ known.t0.result + known.count.result =
+        omega only (known.t0.is, known.count.is, known.requires.left) in
+    let hpair = ap (λ m. conv_x_bound_acc known.args.row.now known.args.coeffs.now
+                            known.args.xdim known.args.radius known.args.x m) hlen ∙ heq in
+    known.conv_x_uncond_scalar.ensures.value
+    ∙ ap (λ p. div binary32 p.0 p.1) (sym hpair)
+
+pub conv_x_mid_scalar_opt-returns {𝓁} :
+    conv_x_mid_scalar_opt-returns-goal {𝓁}
+conv_x_mid_scalar_opt-returns known =
+    let hpair = conv_x_bound_eq_uncond_all
+                    known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                    (2 * known.args.radius + 1)
+                    (omega only (known.requires.lo))
+                    (omega only (known.requires.hi)) in
+    known.conv_x_uncond_scalar.ensures.value
+    ∙ ap (λ p. div binary32 p.0 p.1) (sym hpair)
+
+pub conv_x_right_border_opt-returns {𝓁} :
+    conv_x_right_border_opt-returns-goal {𝓁}
+conv_x_right_border_opt-returns known =
+    let heq_all = conv_x_bound_eq_uncond_all
+                    known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                    known.count.result
+                    (omega only (known.requires.lo))
+                    (omega only (known.count.is, known.requires.right)) in
+    let hlen : 2 * known.args.radius + 1
+               ≡ known.count.result + ((2 * known.args.radius + 1) - known.count.result) =
+        omega only (known.count.is, known.requires.right, known.requires.border) in
+    let hskip = conv_x_bound_skip_suffix
+                    known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                    known.count.result ((2 * known.args.radius + 1) - known.count.result)
+                    (omega only (known.count.is, known.requires.right)) in
+    let hpair = ap (λ m. conv_x_bound_acc known.args.row.now known.args.coeffs.now
+                            known.args.xdim known.args.radius known.args.x m) hlen
+                ∙ hskip ∙ heq_all in
+    known.conv_x_uncond_scalar.ensures.value
+    ∙ ap (λ p. div binary32 p.0 p.1) (sym hpair)
+
+pub conv_x_narrow_opt-returns {𝓁} :
+    conv_x_narrow_opt-returns-goal {𝓁}
+conv_x_narrow_opt-returns known =
+    let hpair : conv_x_bound_acc known.args.row.now known.args.coeffs.now
+                    known.args.xdim known.args.radius known.args.x (2 * known.args.radius + 1)
+                ≡ conv_x_uncond_acc known.args.row.now known.args.coeffs.now
+                    known.args.radius known.args.x known.t0.result known.count.result =
+        elim known.if-x-radius.branch
+            [ inl wl ↦
+                (elim known.if-rem-radius.branch
+                    [ inl wr ↦
+                        (let hmid = conv_x_bound_eq_uncond_mid
+                            known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                            known.t0.result known.count.result
+                            (omega only (known.t0.is, wl.m_lo-is, wl.if-x-radius.is))
+                            (λ _. omega only (known.t0.is, wl.m_lo-is, wl.if-x-radius.is))
+                            (omega only (known.t0.is, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wl.m_lo-is, wl.if-x-radius.is, wr.m_hi-is, wr.if-rem-radius.is)) in
+                        let hskip = conv_x_bound_skip_suffix
+                            known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                            (known.t0.result + known.count.result)
+                            ((2 * known.args.radius + 1) - (known.t0.result + known.count.result))
+                            (omega only (known.t0.is, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wl.m_lo-is, wl.if-x-radius.is, wr.m_hi-is, wr.if-rem-radius.is)) in
+                        let hlen : 2 * known.args.radius + 1
+                                   ≡ (known.t0.result + known.count.result) + ((2 * known.args.radius + 1) - (known.t0.result + known.count.result)) =
+                            omega only (known.t0.is, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wl.m_lo-is, wl.if-x-radius.is, wr.m_hi-is, wr.if-rem-radius.is) in
+                        ap (λ m. conv_x_bound_acc known.args.row.now known.args.coeffs.now
+                                    known.args.xdim known.args.radius known.args.x m) hlen
+                        ∙ hskip ∙ hmid)
+                    | inr wr ↦
+                        (let hmid = conv_x_bound_eq_uncond_mid
+                            known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                            known.t0.result known.count.result
+                            (omega only (known.t0.is, wl.m_lo-is, wl.if-x-radius.is))
+                            (λ _. omega only (known.t0.is, wl.m_lo-is, wl.if-x-radius.is))
+                            (omega only (known.t0.is, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wl.m_lo-is, wl.if-x-radius.is, wr.m_hi-is, wr.if-rem-radius.is)) in
+                        let hlen : 2 * known.args.radius + 1 ≡ known.t0.result + known.count.result =
+                            omega only (known.t0.is, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wl.m_lo-is, wl.if-x-radius.is, wr.m_hi-is, wr.if-rem-radius.is) in
+                        ap (λ m. conv_x_bound_acc known.args.row.now known.args.coeffs.now
+                                    known.args.xdim known.args.radius known.args.x m) hlen
+                        ∙ hmid) ])
+            | inr wl ↦
+                (let ht0 : known.t0.result ≡ 0 = omega only (known.t0.is, wl.m_lo-is) in
+                elim known.if-rem-radius.branch
+                    [ inl wr ↦
+                        (let hall = conv_x_bound_eq_uncond_all
+                            known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                            known.count.result
+                            (omega only (wl.if-x-radius.is))
+                            (omega only (ht0, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wr.m_hi-is, wr.if-rem-radius.is)) in
+                        let hskip = conv_x_bound_skip_suffix
+                            known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                            known.count.result
+                            ((2 * known.args.radius + 1) - known.count.result)
+                            (omega only (ht0, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wr.m_hi-is, wr.if-rem-radius.is)) in
+                        let hlen : 2 * known.args.radius + 1
+                                   ≡ known.count.result + ((2 * known.args.radius + 1) - known.count.result) =
+                            omega only (ht0, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wr.m_hi-is, wr.if-rem-radius.is) in
+                        ap (λ m. conv_x_bound_acc known.args.row.now known.args.coeffs.now
+                                    known.args.xdim known.args.radius known.args.x m) hlen
+                        ∙ hskip ∙ hall
+                        ∙ ap (λ z. conv_x_uncond_acc known.args.row.now known.args.coeffs.now
+                                    known.args.radius known.args.x z known.count.result) (sym ht0))
+                    | inr wr ↦
+                        (let hall = conv_x_bound_eq_uncond_all
+                            known.args.row.now known.args.coeffs.now known.args.xdim known.args.radius known.args.x
+                            known.count.result
+                            (omega only (wl.if-x-radius.is))
+                            (omega only (ht0, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wr.m_hi-is, wr.if-rem-radius.is)) in
+                        let hlen : 2 * known.args.radius + 1 ≡ known.count.result =
+                            omega only (ht0, known.t1.is, known.count.is, known.rem.is, known.requires.x_fit, wr.m_hi-is, wr.if-rem-radius.is) in
+                        ap (λ m. conv_x_bound_acc known.args.row.now known.args.coeffs.now
+                                    known.args.xdim known.args.radius known.args.x m) hlen
+                        ∙ hall
+                        ∙ ap (λ z. conv_x_uncond_acc known.args.row.now known.args.coeffs.now
+                                    known.args.radius known.args.x z known.count.result) (sym ht0)) ]) ]
+    in
+    known.conv_x_uncond_scalar.ensures.value
+    ∙ ap (λ p. div binary32 p.0 p.1) (sym hpair)

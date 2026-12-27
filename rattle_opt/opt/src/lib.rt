@@ -1,0 +1,299 @@
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from RattleIeee.Arithmetic use div, mul };
+ghost { from RattleIeee.Float use binary32, canonicalize };
+ghost { from native.List use get_elem? };
+
+use dsp_core::{add32, div32, fir_mac32, fir_mac_f32x8, load_f32x8, scale_f32x8};
+use std::simd::f32x8;
+
+/// Unconditional branchless scalar accumulation helper over `t` in `[t0, t0 + count)`.
+#[total]
+fn conv_x_uncond_scalar(
+    row: &[f32],
+    coeffs: &[f32],
+    radius: usize,
+    x: usize,
+    t0: usize,
+    count: usize,
+) -> f32
+    requires taps { t0 + count ≤ length coeffs.now }
+    requires lo { radius ≤ x + t0 }
+    requires hi { x + t0 + count ≤ length row.now + radius }
+    requires no_ovf { x + t0 + count < 2 ^ 64 }
+    ensures value {
+        canonicalize result ≡
+            div binary32
+                (specs.conv_x_uncond_acc row.now coeffs.now radius x t0 count).0
+                (specs.conv_x_uncond_acc row.now coeffs.now radius x t0 count).1
+    }
+{
+    let mut sum = 0.0f32;
+    let mut weight_sum = 0.0f32;
+    let mut i: usize = 0;
+
+    while i < count {
+        let t = t0 + i;
+        let w = coeffs[t];
+        weight_sum = add32(weight_sum, w);
+        sum = fir_mac32(sum, row[x + t - radius], w);
+        i += 1;
+    }
+
+    div32(sum, weight_sum)
+}
+
+/// Optimized branchless left-border X-direction scalar pixel kernel.
+/// Proves exact 0-ULP parity with `conv_x_pixel_base` (`specs.conv_x_pixel_spec`).
+#[total]
+pub fn conv_x_left_border_opt(
+    row: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    radius: usize,
+    x: usize,
+) -> f32
+    requires dim { xdim ≤ length row.now }
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    requires rad_fit { xdim + radius + 1 < 2 ^ 64 }
+    requires left { x < radius }
+    requires wide { 2 * radius < xdim }
+    ensures value {
+        canonicalize result ≡ specs.conv_x_pixel_spec row.now coeffs.now xdim radius x
+    }
+{
+    let t0 = radius - x;
+    let count = x + radius + 1;
+    conv_x_uncond_scalar(row, coeffs, radius, x, t0, count)
+}
+
+/// Optimized branchless right-border X-direction scalar pixel kernel.
+/// Proves exact 0-ULP parity with `conv_x_pixel_base` (`specs.conv_x_pixel_spec`).
+#[total]
+pub fn conv_x_right_border_opt(
+    row: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    radius: usize,
+    x: usize,
+) -> f32
+    requires dim { xdim ≤ length row.now }
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    requires rad_fit { xdim + radius + 1 < 2 ^ 64 }
+    requires lo { radius ≤ x }
+    requires right { x < xdim }
+    requires border { xdim ≤ x + radius }
+    ensures value {
+        canonicalize result ≡ specs.conv_x_pixel_spec row.now coeffs.now xdim radius x
+    }
+{
+    let count = radius + (xdim - x);
+    conv_x_uncond_scalar(row, coeffs, radius, x, 0, count)
+}
+
+/// Optimized branchless interior-tail X-direction scalar pixel kernel (`radius <= x < xdim - radius`).
+/// Proves exact 0-ULP parity with `conv_x_pixel_base` (`specs.conv_x_pixel_spec`).
+#[total]
+pub fn conv_x_mid_scalar_opt(
+    row: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    radius: usize,
+    x: usize,
+) -> f32
+    requires dim { xdim ≤ length row.now }
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    requires rad_fit { xdim + radius + 1 < 2 ^ 64 }
+    requires lo { radius ≤ x }
+    requires hi { x + radius < xdim }
+    ensures value {
+        canonicalize result ≡ specs.conv_x_pixel_spec row.now coeffs.now xdim radius x
+    }
+{
+    conv_x_uncond_scalar(row, coeffs, radius, x, 0, 2 * radius + 1)
+}
+
+/// Optimized branchless narrow-row X-direction scalar pixel kernel (`safe_width == 0`).
+/// Proves exact 0-ULP parity with `conv_x_pixel_base` (`specs.conv_x_pixel_spec`).
+#[total]
+pub fn conv_x_narrow_opt(
+    row: &[f32],
+    coeffs: &[f32],
+    xdim: usize,
+    radius: usize,
+    x: usize,
+) -> f32
+    requires dim { xdim ≤ length row.now }
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    requires rad_fit { xdim + radius + 1 < 2 ^ 64 }
+    requires x_fit { x < xdim }
+    ensures value {
+        canonicalize result ≡ specs.conv_x_pixel_spec row.now coeffs.now xdim radius x
+    }
+{
+    let m_lo = if x < radius { x } else { radius };
+    let t0 = radius - m_lo;
+    let rem = xdim - 1 - x;
+    let m_hi = if rem < radius { rem } else { radius };
+    let t1 = radius + m_hi;
+    let count = (t1 - t0) + 1;
+    conv_x_uncond_scalar(row, coeffs, radius, x, t0, count)
+}
+
+/// Optimized X-direction interior 8-wide SIMD kernel.
+/// Uses pre-broadcast weights `vweights` and hoisted `base_off = x - radius`.
+/// Proves exact 0-ULP lane-for-lane parity with `conv_x_interior_f32x8_base`.
+#[total]
+pub fn conv_x_interior_f32x8_opt(
+    row: &[f32],
+    vweights: &[f32x8],
+    coeffs: &[f32],
+    radius: usize,
+    x: usize,
+) -> f32x8
+    requires lo { radius ≤ x }
+    requires hi { (x - radius) + (2 * radius) + 8 ≤ length row.now }
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    requires vlen { 2 * radius + 1 ≤ length vweights.now }
+    requires vmatch {
+        (t : ℕ) → t < 2 * radius + 1 → (l : ℕ) → l < 8 →
+            (vw : _) → get_elem? vweights.now t ≡ Some vw →
+            specs.lane_f32 vw l ≡ specs.lane_f32 coeffs.now t
+    }
+    ensures value {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.conv_tap_sum row.now coeffs.now ((x - radius) + l) 1 0 (2 * radius + 1)
+    }
+{
+    let num_taps = 2 * radius + 1;
+    let base_off = x - radius;
+    let mut sum = f32x8::splat(0.0f32);
+    let mut t: usize = 0;
+
+    while t < num_taps {
+        let v = load_f32x8(row, base_off + t);
+        sum = fir_mac_f32x8(sum, v, vweights[t]);
+        t += 1;
+    }
+
+    sum
+}
+
+/// Optimized Y/Z-direction interior 8-wide SIMD kernel.
+/// Uses pre-broadcast weights `vweights`, hoisted `src += stride` (peeled final tap),
+/// and omits the identity `1.0f * sum` scaling multiplication.
+#[total]
+pub fn conv_yz_interior_f32x8_opt(
+    input: &[f32],
+    vweights: &[f32x8],
+    coeffs: &[f32],
+    row_off: usize,
+    stride: usize,
+    radius: usize,
+) -> f32x8
+    requires taps { 2 * radius + 1 ≤ length coeffs.now }
+    requires vlen { 2 * radius + 1 ≤ length vweights.now }
+    requires vmatch {
+        (t : ℕ) → t < 2 * radius + 1 → (l : ℕ) → l < 8 →
+            (vw : _) → get_elem? vweights.now t ≡ Some vw →
+            specs.lane_f32 vw l ≡ specs.lane_f32 coeffs.now t
+    }
+    requires bounds { (t : ℕ) → t < 2 * radius + 1 → row_off + t * stride + 8 ≤ length input.now }
+    requires no_ovf { row_off + (2 * radius) * stride + 8 < 2 ^ 64 }
+    ensures value {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.conv_tap_sum input.now coeffs.now (row_off + l) stride 0 (2 * radius + 1)
+    }
+{
+    let last_t = 2 * radius;
+    let mut sum = f32x8::splat(0.0f32);
+    let mut src_off = row_off;
+    let mut t: usize = 0;
+
+    while t < last_t {
+        let v = load_f32x8(input, src_off);
+        sum = fir_mac_f32x8(sum, v, vweights[t]);
+        src_off += stride;
+        t += 1;
+    }
+
+    let v_last = load_f32x8(input, src_off);
+    fir_mac_f32x8(sum, v_last, vweights[last_t])
+}
+
+/// Optimized Y/Z-direction border 8-wide SIMD kernel.
+/// Uses pre-broadcast weights `vweights`, hoisted `base_off = row_off + t0 * stride` with
+/// `src += stride` (peeled final tap), and scales by `overall_scale`.
+#[total]
+pub fn conv_yz_border_f32x8_opt(
+    input: &[f32],
+    vweights: &[f32x8],
+    coeffs: &[f32],
+    row_off: usize,
+    stride: usize,
+    t0: usize,
+    count: usize,
+    overall_scale: f32,
+) -> f32x8
+    requires nonempty { 0 < count }
+    requires taps { t0 + count ≤ length coeffs.now }
+    requires vlen { t0 + count ≤ length vweights.now }
+    requires vmatch {
+        (t : ℕ) → t0 ≤ t → t < t0 + count → (l : ℕ) → l < 8 →
+            (vw : _) → get_elem? vweights.now t ≡ Some vw →
+            specs.lane_f32 vw l ≡ specs.lane_f32 coeffs.now t
+    }
+    requires bounds { (i : ℕ) → i < count → row_off + (t0 + i) * stride + 8 ≤ length input.now }
+    requires no_ovf { row_off + (t0 + count) * stride + 8 < 2 ^ 64 }
+    ensures value {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ mul binary32 overall_scale
+                (specs.conv_tap_sum input.now coeffs.now (row_off + l) stride t0 count)
+    }
+{
+    let last_i = count - 1;
+    let mut sum = f32x8::splat(0.0f32);
+    let mut src_off = row_off + t0 * stride;
+    let mut i: usize = 0;
+
+    while i < last_i {
+        let v = load_f32x8(input, src_off);
+        sum = fir_mac_f32x8(sum, v, vweights[t0 + i]);
+        src_off += stride;
+        i += 1;
+    }
+
+    let v_last = load_f32x8(input, src_off);
+    let total_sum = fir_mac_f32x8(sum, v_last, vweights[t0 + last_i]);
+    scale_f32x8(overall_scale, total_sum)
+}
+
+#[test]
+fn test_conv_opt_parity() {
+    let coeffs = [0.25f32, 0.5f32, 0.25f32];
+    let row = [
+        1.0f32, 2.0f32, 4.0f32, 8.0f32, 3.0f32, 5.0f32,
+        7.0f32, 11.0f32, 13.0f32, 17.0f32, 19.0f32, 23.0f32,
+        29.0f32, 31.0f32, 37.0f32, 41.0f32,
+    ];
+    let xl = conv_x_left_border_opt(&row, &coeffs, 16, 1, 0);
+    let xm = conv_x_mid_scalar_opt(&row, &coeffs, 16, 1, 5);
+    let xr = conv_x_right_border_opt(&row, &coeffs, 16, 1, 15);
+    let xn = conv_x_narrow_opt(&row, &coeffs, 4, 1, 1);
+    assert!(xl == (0.5f32 * 1.0f32 + 0.25f32 * 2.0f32) / (0.5f32 + 0.25f32));
+    assert!(xm == (0.25f32 * 3.0f32 + 0.5f32 * 5.0f32 + 0.25f32 * 7.0f32) / 1.0f32);
+    assert!(xr == (0.25f32 * 37.0f32 + 0.5f32 * 41.0f32) / (0.25f32 + 0.5f32));
+    assert!(xn == (0.25f32 * 1.0f32 + 0.5f32 * 2.0f32 + 0.25f32 * 4.0f32) / 1.0f32);
+
+    let vw = [f32x8::splat(0.25f32), f32x8::splat(0.5f32), f32x8::splat(0.25f32)];
+    let vx = conv_x_interior_f32x8_opt(&row, &vw, &coeffs, 1, 1);
+    assert!(vx.to_array()[0] == 0.25f32 * 1.0f32 + 0.5f32 * 2.0f32 + 0.25f32 * 4.0f32);
+    let vy = conv_yz_interior_f32x8_opt(&row, &vw, &coeffs, 0, 1, 1);
+    assert!(vy.to_array()[0] == 0.25f32 * 1.0f32 + 0.5f32 * 2.0f32 + 0.25f32 * 4.0f32);
+    let vb = conv_yz_border_f32x8_opt(&row, &vw, &coeffs, 0, 1, 1, 2, 1.0f32 / 0.75f32);
+    assert!(vb.to_array()[0] == (1.0f32 / 0.75f32) * (0.5f32 * 2.0f32 + 0.25f32 * 4.0f32));
+}

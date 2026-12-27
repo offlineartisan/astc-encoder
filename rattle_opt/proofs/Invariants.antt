@@ -1,0 +1,79 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.astc_encoder_bridge.crate.given use
+    astc_enc_conv_x_row_base-given, astc_enc_conv_x_row_opt-given,
+    astc_enc_conv_yz_row_base-given, astc_enc_conv_yz_row_opt-given,
+    build_vweights-given
+from Rattle.astc_encoder_bridge.specs use lane_f32
+from RattleGenerated.Prelude use Some
+from native.List use get_elem?, length
+from std.Path use ◌≡◌
+
+abbrev pub build_vweights {𝓁} : build_vweights-given {𝓁, _}
+build_vweights = record {
+    loop-t = λ now.
+        (now.t ≤ now.num_taps)
+        × (length now.vw ≡ 15)
+        × ((i : ℕ) → i < now.t → (l : ℕ) → l < 8 →
+            (v : _) → get_elem? now.vw i ≡ Some v →
+            lane_f32 v l ≡ lane_f32 now.coeffs.now i);
+    loop-t-measure = λ now. now.num_taps - now.t;
+}
+
+abbrev pub astc_enc_conv_x_row_base {𝓁} : astc_enc_conv_x_row_base-given {𝓁, _}
+astc_enc_conv_x_row_base = record {
+    loop-x = λ now.
+        (now.x ≤ now.xdim)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-measure = λ now. now.xdim - now.x;
+}
+
+abbrev pub astc_enc_conv_x_row_opt {𝓁} : astc_enc_conv_x_row_opt-given {𝓁, _}
+astc_enc_conv_x_row_opt = record {
+    loop-x = λ now.
+        (now.x ≤ now.radius)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-measure = λ now. now.radius - now.x;
+    loop-x-then-safe_w-gt0 = λ now.
+        (now.radius ≤ now.x)
+        × (now.x ≤ now.xdim - now.radius)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-then-safe_w-gt0-measure = λ now. now.safe_end - now.x;
+    loop-x-then-safe_w-gt0-2 = λ now.
+        (now.radius ≤ now.x)
+        × (now.x ≤ now.xdim - now.radius)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-then-safe_w-gt0-2-measure = λ now. now.right_border - now.x;
+    loop-x-then-safe_w-gt0-3 = λ now.
+        (now.xdim - now.radius ≤ now.x)
+        × (now.radius ≤ now.x)
+        × (now.x ≤ now.xdim)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-then-safe_w-gt0-3-measure = λ now. now.xdim - now.x;
+    loop-x-else-safe_w-gt0 = λ now.
+        (now.x ≤ now.xdim)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-else-safe_w-gt0-measure = λ now. now.xdim - now.x;
+}
+
+abbrev pub astc_enc_conv_yz_row_base {𝓁} : astc_enc_conv_yz_row_base-given {𝓁, _}
+astc_enc_conv_yz_row_base = record {
+    loop-x = λ now.
+        (now.x ≤ now.xdim + 8)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-measure = λ now. (now.xdim + 8) - now.x;
+}
+
+abbrev pub astc_enc_conv_yz_row_opt {𝓁} : astc_enc_conv_yz_row_opt-given {𝓁, _}
+astc_enc_conv_yz_row_opt = record {
+    loop-x = λ now.
+        (now.x ≤ now.xdim + 8)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-measure = λ now. (now.xdim + 8) - now.x;
+    loop-x-else-t0-eq0 = λ now.
+        (now.x ≤ now.xdim + 8)
+        × (length now.out.old ≡ length now.args.out.old);
+    loop-x-else-t0-eq0-measure = λ now. (now.xdim + 8) - now.x;
+}

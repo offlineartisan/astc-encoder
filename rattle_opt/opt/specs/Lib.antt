@@ -1,0 +1,8 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Optimized ASTC-encoder separable 1D convolution specs.
+-- Re-exports everything from `astc_encoder_base.specs` (zero duplication).
+
+pub from Rattle.astc_encoder_base.specs use
+    clamp_count, clamp_t0, clamp_t1, clane_f32, conv_tap_sum, conv_x_bound_acc, conv_x_pixel_spec,
+    conv_x_uncond_acc, fir_mac32, lane_f32, one32, safe_end_spec, safe_width_spec, weight_sum_spec,
+    zero32
