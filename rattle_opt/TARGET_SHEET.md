@@ -2,7 +2,7 @@
 
 - **Upstream:** `ARM-software/astc-encoder`
 - **Default / PR base branch:** `main` (HEAD `506714d`)
-- **Checkout:** `/home/offlineartisan/code/rattle-scratchpad/astc-encoder`
+- **Checkout:** `<repo>`
 - **Root license:** `Apache-2.0` (`LICENSE.txt`)
 - **Target file license:** `Apache-2.0` (`SPDX-License-Identifier: Apache-2.0`, `Source/astcenc_lz_optimize.cpp:1-17`)
 - **AI policy:** No AI ban in `CONTRIBUTING.md`, `README.md`, or `.github/`. `CONTRIBUTING.md` allows direct PRs for minor optimizations and bug fixes without a prior issue.
